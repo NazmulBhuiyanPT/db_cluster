@@ -1,0 +1,162 @@
+name: Database Restore
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_server_ip:
+        description: 'Target server IP'
+        required: true
+        default: '192.168.107.93'
+      repo_host_ip:
+        description: 'Repo host IP'
+        required: true
+        default: '172.16.102.4'
+      database_name:
+        description: 'Database name (paycore, paytok, paylog, paytok)'
+        required: true
+        type: choice
+        options:
+          - paycore
+          - paytok
+          - paylog
+          - paykey
+        default: 'paykey'
+      database_data_dir:
+        description: 'Database data directory'
+        required: true
+        default: '/bldata'
+jobs:
+  run-remote-command:
+    runs-on: pt-shared-prod-small
+    timeout-minutes: 60
+    steps:
+    - name: Check out current branch automated_restorations_aws folder
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: |
+          automated_restorations_aws
+        sparse-checkout-cone-mode: false  # Set true for modern Git versions (cone mode = faster)
+        fetch-depth: 1
+    - name: Restore database
+      env:
+        REMOTE_SERVER_IP: ${{ inputs.target_server_ip }}
+        REPO_HOST_IP: ${{ inputs.repo_host_ip }}
+        DATABASE_NAME: ${{ inputs.database_name }}
+        DATABASE_DATA_DIR:  ${{ inputs.database_data_dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.ssh"
+        cat > "$HOME/.ssh/id_rsa" <<EOF
+        ${{ secrets.DATABASE_PRIVATE_KEY_UAT }}
+        EOF
+        chmod 600 "$HOME/.ssh/id_rsa"
+        echo "Current branch: ${{ github.ref_name }}"
+        echo "Files in workspace:"
+        pwd
+        cd automated_restorations_aws
+        echo "Printing date on remote server"        
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "date"
+        echo "Delete remote scripts directory and create new one"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres rm -rf ${DATABASE_DATA_DIR}/workdir/scripts && sudo -u postgres mkdir -p ${DATABASE_DATA_DIR}/workdir/scripts" && mkdir /tmp/upload
+        scp auto_restore.sh destroy.sh pg_hba_${DATABASE_NAME}.conf users_${DATABASE_NAME}.sql 001-${DATABASE_NAME}_script.sql svc_db_automation@${REMOTE_SERVER_IP}:/tmp/upload/
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres cp /tmp/upload/auto_restore.sh ${DATABASE_DATA_DIR}/workdir/scripts/ && sudo -u postgres cp /tmp/upload/destroy.sh ${DATABASE_DATA_DIR}/workdir/scripts/"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres cp /tmp/upload/pg_hba_${DATABASE_NAME}.conf ${DATABASE_DATA_DIR}/workdir/scripts/ && sudo -u postgres cp /tmp/upload/users_${DATABASE_NAME}.sql ${DATABASE_DATA_DIR}/workdir/scripts/"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres cp /tmp/upload/001-${DATABASE_NAME}_script.sql ${DATABASE_DATA_DIR}/workdir/scripts/"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres chmod +x ${DATABASE_DATA_DIR}/workdir/scripts/auto_restore.sh && sudo -u postgres chmod +x ${DATABASE_DATA_DIR}/workdir/scripts/destroy.sh"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "time sudo -u postgres ${DATABASE_DATA_DIR}/workdir/scripts/destroy.sh -d ${DATABASE_DATA_DIR}/workdir/datadir "
+        echo "Restore Database"
+        
+        if [[ "${DATABASE_NAME}" == "paycore" ]]; then
+          echo "Paycore restoration"
+          ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "time sudo -u postgres screen -dmS database_restore bash -c '${DATABASE_DATA_DIR}/workdir/scripts/auto_restore.sh --stanzaname sharedeu_${DATABASE_NAME} -d ${DATABASE_DATA_DIR}/workdir/datadir -r ${REPO_HOST_IP} > /tmp/restore.txt'"
+        else
+          ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "time sudo -u postgres ${DATABASE_DATA_DIR}/workdir/scripts/auto_restore.sh --stanzaname sharedeu_${DATABASE_NAME} -d ${DATABASE_DATA_DIR}/workdir/datadir -r ${REPO_HOST_IP}"
+        fi
+        echo "First part completed"
+  check-file-exists:
+    runs-on: pt-shared-prod-small
+    needs: run-remote-command
+    timeout-minutes: 1400
+    steps:
+      - name: Check out current branch automated_restorations_aws folder
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            automated_restorations_aws
+          sparse-checkout-cone-mode: false  # Set true for modern Git versions (cone mode = faster)
+          fetch-depth: 1
+      - name: Check file on remote server with retry
+        env:
+          REMOTE_SERVER_IP: ${{ inputs.target_server_ip }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          cat > "$HOME/.ssh/id_rsa" <<EOF
+          ${{ secrets.DATABASE_PRIVATE_KEY_UAT }}
+          EOF
+          chmod 600 "$HOME/.ssh/id_rsa"
+          echo "Current branch: ${{ github.ref_name }}"
+          FILE_PATH="/tmp/restored.done"
+          
+          echo "Checking if file exists: $FILE_PATH"
+          ATTEMPTS=0
+          MAX_ATTEMPTS=20
+          while [[ $ATTEMPTS -lt $MAX_ATTEMPTS ]]
+          do
+            if ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "[ -f \"$FILE_PATH\" ]"; then
+              echo "✅ File found: $FILE_PATH"
+              exit 0
+            else
+              echo "❌ File not found. Retrying in 1 hour..."
+              echo "Attemp ${ATTEMPTS} of max attempts ${MAX_ATTEMPTS} "
+              sleep 1h
+              ((ATTEMPTS++))
+            fi
+          done
+          
+          echo "❌ File not found after $MAX_ATTEMPTS attempts."
+          exit 1
+        
+  post-restore-command:
+    runs-on: pt-shared-prod-small
+    timeout-minutes: 60
+    needs: check-file-exists
+    steps:
+    - name: Check out current branch automated_restorations_aws folder
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: |
+          automated_restorations_aws
+        sparse-checkout-cone-mode: false  # Set true for modern Git versions (cone mode = faster)
+        fetch-depth: 1
+    - name: Post database restore
+      env:
+        REMOTE_SERVER_IP: ${{ inputs.target_server_ip }}
+        DATABASE_NAME: ${{ inputs.database_name }}
+        DATABASE_DATA_DIR:  ${{ inputs.database_data_dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.ssh"
+        cat > "$HOME/.ssh/id_rsa" <<EOF
+        ${{ secrets.DATABASE_PRIVATE_KEY_UAT }}
+        EOF
+        chmod 600 "$HOME/.ssh/id_rsa"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres cp ${DATABASE_DATA_DIR}/workdir/scripts/pg_hba_${DATABASE_NAME}.conf ${DATABASE_DATA_DIR}/workdir/datadir/sharedeu_${DATABASE_NAME}_datadir/pg_hba.conf"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres psql -c 'select pg_reload_conf()'"
+        ssh -o StrictHostKeyChecking=no svc_db_automation@${REMOTE_SERVER_IP} "sudo -u postgres psql -d ${DATABASE_NAME} -f ${DATABASE_DATA_DIR}/workdir/scripts/users_${DATABASE_NAME}.sql"
+      
+        if [[ "$DATABASE_NAME" == "paytok" || "$DATABASE_NAME" == "paycore" || "$DATABASE_NAME" == "paykey" ]]; then
+          echo "Starting anonymization script for ${DATABASE_NAME} $(date)"
+          ssh -n -T -o BatchMode=yes -o StrictHostKeyChecking=no \
+          svc_db_automation@"${REMOTE_SERVER_IP}" \
+          "sudo -u postgres bash -c '
+            set -euo pipefail
+            PAGER=cat
+            psql -X -q --pset pager=off -v ON_ERROR_STOP=1 \
+                  -d ${DATABASE_NAME} \
+                  -f ${DATABASE_DATA_DIR}/workdir/scripts/001-${DATABASE_NAME}_script.sql \
+                  </dev/null  > ${DATABASE_DATA_DIR}/workdir/scripts/${DATABASE_NAME}.sql.log 2>&1
+            echo \"[remote] ✅ ${DATABASE_NAME} script finished at \$(date)\"
+          '"
+          echo "Anonymization script for ${DATABASE_NAME} finished at $(date)"
+        fi
